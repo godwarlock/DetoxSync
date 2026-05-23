@@ -42,28 +42,73 @@ typedef void (^RCTSourceLoadBlock)(NSError *error, id source);
 
 // Static variables
 static NSMutableArray* _observedQueues;
+static void (*orig_runRunLoopThread)(id, SEL) = NULL;
+
+// Compatibility globals - other files (CADisplayLink+DTXSpy.m, CFRunLoopDescription.m)
+// extern these symbols and may read them. Multi-engine code maintains them as
+// "most recently tracked" pointers; do not rely on them for completeness.
 atomic_cfrunloop __RNRunLoop = ATOMIC_VAR_INIT(NULL);
 atomic_constvoidptr __RNThread = ATOMIC_VAR_INIT(NULL);
-static void (*orig_runRunLoopThread)(id, SEL) = NULL;
 static int (*__orig__UIApplication_run_orig)(id self, SEL _cmd);
 static void (*__orig_loadBundleAtURL_onProgress_onComplete)(id self, SEL _cmd, NSURL* url, id onProgress, RCTSourceLoadBlock onComplete);
+
+#pragma mark - Multi-engine JavaScript Context Tracking
+
+// Multi-engine support: track every JS thread/runloop that ever started.
+// Replaces the previous single-slot __RNRunLoop / __RNThread globals which
+// could only describe one bridge at a time and caused untrack/retrack
+// thrashing when multiple RN bridges (e.g. container + mini apps) coexisted.
+static NSMutableSet<NSThread*>* _trackedJSThreads;
+static NSMutableSet* _trackedJSRunLoops; // holds (__bridge id)CFRunLoopRef boxes
+static dispatch_queue_t _trackedJSContextQueue;
+
+static void _DTXInitJSContextTracking(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        _trackedJSThreads = [NSMutableSet new];
+        _trackedJSRunLoops = [NSMutableSet new];
+        _trackedJSContextQueue = dispatch_queue_create("com.wix.detox.jsContextTracking", DISPATCH_QUEUE_SERIAL);
+    });
+}
+
+static void DTXSyncTrackJSContext(NSThread* thread, CFRunLoopRef runLoop) {
+    _DTXInitJSContextTracking();
+    dispatch_sync(_trackedJSContextQueue, ^{
+        if ([_trackedJSThreads containsObject:thread]) {
+            // Same thread re-entering runRunLoop (e.g. after JSEngine restart) - already tracked.
+            return;
+        }
+        NSUInteger idx = _trackedJSThreads.count + 1;
+        NSString* threadName = idx == 1 ? @"JavaScript Thread" : [NSString stringWithFormat:@"JavaScript Thread #%lu", (unsigned long)idx];
+        NSString* runLoopName = idx == 1 ? @"JavaScript RunLoop" : [NSString stringWithFormat:@"JavaScript RunLoop #%lu", (unsigned long)idx];
+
+        [_trackedJSThreads addObject:thread];
+        [_trackedJSRunLoops addObject:(__bridge id)(void*)runLoop];
+
+        DTXSyncResourceVerboseLog(@"Tracking JS context #%lu (thread=%@ runLoop=%p)", (unsigned long)idx, thread, runLoop);
+        [DTXSyncManager trackThread:thread name:threadName];
+        [DTXSyncManager trackCFRunLoop:runLoop name:runLoopName];
+
+        // Update compatibility globals (best-effort: point to the most-recently tracked context).
+        // Used by CFRunLoopDescription.m for logging only.
+        atomic_store(&__RNRunLoop, runLoop);
+        const void* oldThreadPtr = atomic_exchange(&__RNThread, CFBridgingRetain(thread));
+        if (oldThreadPtr != NULL) {
+            NSThread* _ = CFBridgingRelease(oldThreadPtr); // balance the previous retain
+            (void)_;
+        }
+    });
+}
 
 #pragma mark - JavaScript Thread Management
 
 static void swz_runRunLoopThread(id self, SEL _cmd) {
-    CFRunLoopRef oldRunloop = atomic_load(&__RNRunLoop);
-    NSThread* oldThread = CFBridgingRelease(atomic_load(&__RNThread));
-    [DTXSyncManager untrackThread:oldThread];
-    [DTXSyncManager untrackCFRunLoop:oldRunloop];
-
+    // Multi-engine aware: do NOT untrack the "previous" JS thread because in a
+    // multi-bridge app (e.g. LKB mini-app architecture) older bridges keep
+    // running their JS thread while a new bridge starts up. Simply append.
     CFRunLoopRef current = CFRunLoopGetCurrent();
-    atomic_store(&__RNRunLoop, current);
-    atomic_store(&__RNThread, CFBridgingRetain([NSThread currentThread]));
+    DTXSyncTrackJSContext([NSThread currentThread], current);
 
-    [DTXSyncManager trackThread:[NSThread currentThread] name:@"JavaScript Thread"];
-    [DTXSyncManager trackCFRunLoop:current name:@"JavaScript RunLoop"];
-
-    oldThread = nil;
     orig_runRunLoopThread(self, _cmd);
 }
 
