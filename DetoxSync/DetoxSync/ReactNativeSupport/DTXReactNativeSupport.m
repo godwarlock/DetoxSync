@@ -409,6 +409,34 @@ static void _setupRNSupport(void) {
 }
 
 + (void)cleanupBeforeReload {
+    // Multi-engine aware: in a single-bridge app this is called on hot-reload
+    // (Cmd+R) to flush stale module queues before the new bridge's modules
+    // re-track theirs. In a multi-bridge app, however, _observedQueues holds
+    // queues from ALL active bridges - blindly clearing it would untrack
+    // queues belonging to bridges that are NOT being reloaded, leaving Detox
+    // unable to detect their busy state.
+    //
+    // We detect the multi-bridge case by checking whether more than one JS
+    // thread is currently tracked (set up earlier by DTXSyncTrackJSContext).
+    // When multiple bridges are alive, we rely on each queue's
+    // DTXObjectDeallocHelper to auto-cleanup when the queue is released by
+    // the bridge being torn down.
+    __block NSUInteger threadCount = 0;
+    if (_trackedJSContextQueue != nil && _trackedJSThreads != nil) {
+        dispatch_sync(_trackedJSContextQueue, ^{
+            threadCount = _trackedJSThreads.count;
+        });
+    }
+
+    if (threadCount > 1) {
+        dtx_log_info(@"Multi-bridge detected (JS threads=%lu); skipping aggressive cleanup, relying on dealloc helpers", (unsigned long)threadCount);
+        // Still re-track UIManager queue defensively in case it was lazily created.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            _DTXTrackUIManagerQueue();
+        });
+        return;
+    }
+
     dtx_log_info(@"Cleaning idling resource before RN load");
 
     for (dispatch_queue_t queue in _observedQueues) {
