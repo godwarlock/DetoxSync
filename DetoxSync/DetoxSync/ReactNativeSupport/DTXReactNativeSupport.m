@@ -130,17 +130,98 @@ static int __detox_sync_UIApplication_run(id self, SEL _cmd) {
     return __orig__UIApplication_run_orig(self, _cmd);
 }
 
+#pragma mark - Bundle Load (Multi-engine aware)
+
+// Multi-engine bundle-load tracking.
+//
+// The original DetoxSync called -waitForReactNativeLoadWithCompletionHandler:
+// for every loadBundleAtURL, registering a fresh NSNotificationCenter
+// observer that resolved on RCTContentDidAppearNotification. In a single-
+// bridge app this is fine. In a multi-bridge app (e.g. LKB mini-app
+// architecture used by Luckin Coffee), the notification is *global*, so
+// when bridge A finishes loading the observers belonging to still-loading
+// bridge B also fire and prematurely end B's idle resource - Detox then
+// thinks the whole app is idle while a bridge is still booting.
+//
+// Strategy: refcount + single shared observer.
+//   - Every concurrent loadBundleAtURL increments _pendingBundleLoadCount.
+//   - We install a single NSNotificationCenter observer (not one per call).
+//   - Each RCTContentDidAppearNotification (and the fail counterpart)
+//     decrements the count. When the count reaches zero the shared idle
+//     resource is ended and the observer is removed.
+//   - This is conservative for the multi-bridge case: it does not try to
+//     route notifications back to specific bridges, but it guarantees that
+//     Detox waits for *all* observed loads to produce some signal.
+static NSInteger _pendingBundleLoadCount = 0;
+static id<DTXSingleEvent> _sharedBundleLoadResource = nil;
+static id _sharedBundleLoadAppearObserver = nil;
+static id _sharedBundleLoadFailObserver = nil;
+static dispatch_queue_t _bundleLoadQueue;
+
+static void _DTXInitBundleLoadTracking(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        _bundleLoadQueue = dispatch_queue_create("com.wix.detox.bundleLoad", DISPATCH_QUEUE_SERIAL);
+    });
+}
+
+static void _DTXOnBundleLoadSignal(void); // forward decl
+
+static void _DTXBundleLoadDidStart(void) {
+    _DTXInitBundleLoadTracking();
+    dispatch_sync(_bundleLoadQueue, ^{
+        _pendingBundleLoadCount += 1;
+        if (_sharedBundleLoadResource == nil) {
+            dtx_log_info(@"Adding idling resource for RN load (pending=%ld)", (long)_pendingBundleLoadCount);
+            _sharedBundleLoadResource = [DTXSingleEventSyncResource singleUseSyncResourceWithObjectDescription:nil eventDescription:@"React Native (bundle load)"];
+
+            void (^onSignal)(NSNotification*) = ^(NSNotification* _Nonnull note) {
+                _DTXOnBundleLoadSignal();
+            };
+
+            _sharedBundleLoadAppearObserver =
+                [[NSNotificationCenter defaultCenter] addObserverForName:@"RCTContentDidAppearNotification"
+                                                                  object:nil
+                                                                   queue:nil
+                                                              usingBlock:onSignal];
+            _sharedBundleLoadFailObserver =
+                [[NSNotificationCenter defaultCenter] addObserverForName:@"RCTJavaScriptDidFailToLoadNotification"
+                                                                  object:nil
+                                                                   queue:nil
+                                                              usingBlock:onSignal];
+        } else {
+            dtx_log_info(@"Joining existing RN load resource (pending=%ld)", (long)_pendingBundleLoadCount);
+        }
+    });
+}
+
+static void _DTXOnBundleLoadSignal(void) {
+    dispatch_async(_bundleLoadQueue, ^{
+        if (_pendingBundleLoadCount > 0) {
+            _pendingBundleLoadCount -= 1;
+        }
+        dtx_log_info(@"Bundle load signal received (pending=%ld)", (long)_pendingBundleLoadCount);
+        if (_pendingBundleLoadCount == 0 && _sharedBundleLoadResource != nil) {
+            if (_sharedBundleLoadAppearObserver) {
+                [[NSNotificationCenter defaultCenter] removeObserver:_sharedBundleLoadAppearObserver];
+                _sharedBundleLoadAppearObserver = nil;
+            }
+            if (_sharedBundleLoadFailObserver) {
+                [[NSNotificationCenter defaultCenter] removeObserver:_sharedBundleLoadFailObserver];
+                _sharedBundleLoadFailObserver = nil;
+            }
+            id<DTXSingleEvent> sr = _sharedBundleLoadResource;
+            _sharedBundleLoadResource = nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [sr endTracking];
+            });
+        }
+    });
+}
+
 static void __detox_sync_loadBundleAtURL_onProgress_onComplete(id self, SEL _cmd, NSURL* url, id onProgress, RCTSourceLoadBlock onComplete) {
     [DTXReactNativeSupport cleanupBeforeReload];
-
-    dtx_log_info(@"Adding idling resource for RN load");
-
-    id<DTXSingleEvent> sr = [DTXSingleEventSyncResource singleUseSyncResourceWithObjectDescription:nil eventDescription:@"React Native (bundle load)"];
-
-    [DTXReactNativeSupport waitForReactNativeLoadWithCompletionHandler:^{
-        [sr endTracking];
-    }];
-
+    _DTXBundleLoadDidStart();
     __orig_loadBundleAtURL_onProgress_onComplete(self, _cmd, url, onProgress, onComplete);
 }
 
